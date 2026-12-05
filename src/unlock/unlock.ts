@@ -50,6 +50,15 @@ function showSection(method: UnlockMethod): void {
   }
 }
 
+async function finishUnlock(): Promise<void> {
+  try {
+    await chrome.runtime.sendMessage({ type: 'UNLOCK_VAULT' });
+  } catch {
+    // Background worker also tracks session state via chrome.storage.onChanged
+  }
+  window.close();
+}
+
 async function triggerBiometric(): Promise<void> {
   bioError.classList.add('hidden');
   bioStatus.textContent = 'Touch your fingerprint sensor or activate your passkey...';
@@ -57,7 +66,7 @@ async function triggerBiometric(): Promise<void> {
 
   try {
     await unlockWithBiometrics();
-    window.close();
+    await finishUnlock();
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Biometric verification failed.';
     bioError.textContent = message;
@@ -129,7 +138,7 @@ formPin.addEventListener('submit', async (e) => {
 
   try {
     await unlockWithPin(pin);
-    window.close();
+    await finishUnlock();
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to unlock with PIN.';
     pinError.textContent = message;
@@ -148,7 +157,7 @@ formPwd.addEventListener('submit', async (e) => {
 
   try {
     await unlockVault(password);
-    window.close();
+    await finishUnlock();
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to unlock vault.';
     pwdError.textContent = message;

@@ -18,6 +18,7 @@ import { sanitizeAccount } from '../shared/accounts';
 
 export const VAULT_STORAGE_KEY = 'dauth.vault';
 export const SESSION_STORAGE_KEY = 'dauth.session';
+export const SESSION_ACTIVITY_KEY = 'dauth.lastActivityAt';
 export const BIOMETRIC_STORAGE_KEY = 'dauth.biometric';
 export const PIN_STORAGE_KEY = 'dauth.pin';
 
@@ -214,8 +215,12 @@ async function writeEncryptedVault(envelope: EncryptedVault): Promise<void> {
 }
 
 async function cacheSessionKey(raw: Uint8Array, salt: string): Promise<void> {
-  const state: SessionState = { key: bytesToBase64(raw), salt, unlockedAt: Date.now() };
-  await chrome.storage.session.set({ [SESSION_STORAGE_KEY]: state });
+  const now = Date.now();
+  const state: SessionState = { key: bytesToBase64(raw), salt, unlockedAt: now };
+  await chrome.storage.session.set({
+    [SESSION_STORAGE_KEY]: state,
+    [SESSION_ACTIVITY_KEY]: now,
+  });
 }
 
 async function readSessionState(): Promise<SessionState | null> {
@@ -250,6 +255,34 @@ export async function isUnlocked(): Promise<boolean> {
 
 export async function getUnlockedAt(): Promise<number | null> {
   return (await readSessionState())?.unlockedAt ?? null;
+}
+
+export async function getLastActivityAt(): Promise<number | null> {
+  const stored = await chrome.storage.session.get([SESSION_ACTIVITY_KEY, SESSION_STORAGE_KEY]);
+  const activity = stored[SESSION_ACTIVITY_KEY];
+  if (typeof activity === 'number' && Number.isFinite(activity)) {
+    return activity;
+  }
+  const state = stored[SESSION_STORAGE_KEY] as SessionState | undefined;
+  return typeof state?.unlockedAt === 'number' ? state.unlockedAt : null;
+}
+
+const ACTIVITY_TOUCH_MIN_INTERVAL_MS = 10_000;
+
+/** Updates the session inactivity timestamp without rewriting the cached AES key. */
+export async function touchSessionActivity(force = false): Promise<void> {
+  const state = await readSessionState();
+  if (!state) {
+    return;
+  }
+  const now = Date.now();
+  if (!force) {
+    const last = await getLastActivityAt();
+    if (last !== null && now - last < ACTIVITY_TOUCH_MIN_INTERVAL_MS) {
+      return;
+    }
+  }
+  await chrome.storage.session.set({ [SESSION_ACTIVITY_KEY]: now });
 }
 
 /**
@@ -356,7 +389,7 @@ export async function verifyPassword(password: string): Promise<boolean> {
 }
 
 export async function lockVault(): Promise<void> {
-  await chrome.storage.session.remove(SESSION_STORAGE_KEY);
+  await chrome.storage.session.remove([SESSION_STORAGE_KEY, SESSION_ACTIVITY_KEY]);
 }
 
 /** Decrypts the vault with the cached session key. Throws VaultLockedError when locked. */
@@ -366,7 +399,9 @@ export async function loadVault(): Promise<VaultData> {
     throw new VaultMissingError();
   }
   const key = await sessionKey(envelope);
-  return normalizeVault(await decryptJson<unknown>(envelope, key));
+  const data = normalizeVault(await decryptJson<unknown>(envelope, key));
+  await touchSessionActivity();
+  return data;
 }
 
 /** Re-encrypts and persists the vault with a fresh IV, keeping the current salt. */
@@ -378,6 +413,7 @@ export async function saveVault(data: VaultData): Promise<void> {
   const key = await sessionKey(envelope);
   const next = await encryptJson(normalizeVault(data), key, envelope.salt, VAULT_FORMAT_VERSION);
   await writeEncryptedVault(next);
+  await touchSessionActivity();
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve();

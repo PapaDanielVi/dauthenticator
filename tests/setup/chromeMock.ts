@@ -61,6 +61,17 @@ const mockSync = Object.assign(new MockStorageArea(), {
   QUOTA_BYTES_PER_ITEM: 8192,
 });
 
+const mockAlarmsMap = new Map<string, { name: string; periodInMinutes?: number }>();
+let mockWindowsList: Array<{ id: number; focused: boolean }> = [];
+
+export function resetMockAlarms(): void {
+  mockAlarmsMap.clear();
+}
+
+export function setMockWindows(windows: Array<{ id: number; focused: boolean }>): void {
+  mockWindowsList = windows;
+}
+
 (globalThis as unknown as { chrome: unknown }).chrome = {
   storage: {
     local: mockLocal,
@@ -75,6 +86,7 @@ const mockSync = Object.assign(new MockStorageArea(), {
     onInstalled: { addListener: () => {} },
     onStartup: { addListener: () => {} },
     onMessage: { addListener: () => {} },
+    sendMessage: async () => ({}),
     openOptionsPage: () => {},
   },
   action: {
@@ -83,7 +95,11 @@ const mockSync = Object.assign(new MockStorageArea(), {
     openPopup: async () => {},
   },
   alarms: {
-    create: async () => {},
+    create: async (name: string, info?: { periodInMinutes?: number }) => {
+      mockAlarmsMap.set(name, { name, periodInMinutes: info?.periodInMinutes });
+    },
+    get: async (name: string) => mockAlarmsMap.get(name),
+    clear: async (name: string) => mockAlarmsMap.delete(name),
     onAlarm: { addListener: () => {} },
   },
   idle: {
@@ -108,8 +124,9 @@ const mockSync = Object.assign(new MockStorageArea(), {
     WINDOW_ID_CURRENT: -2,
     WINDOW_ID_NONE: -1,
     create: async () => ({ id: 1 }),
+    getAll: async () => mockWindowsList,
     onFocusChanged: { addListener: () => {} },
   },
 };
 
-export { mockLocal, mockSession, mockSync };
+export { mockAlarmsMap, mockLocal, mockSession, mockSync };

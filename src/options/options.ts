@@ -19,7 +19,7 @@ import {
   setupPin,
   removePin,
 } from '../crypto/pin';
-import { getSettings, updateSettings } from '../shared/settings';
+import { getSettings, SETTINGS_STORAGE_KEY, updateSettings } from '../shared/settings';
 import { addAccounts } from '../shared/vaultOps';
 import { clearSync, getSyncStatus, mergeFromSync, pushVaultToSync } from '../shared/sync';
 import { exportEncryptedBackup, exportPlainJsonBackup, exportPlainUriList } from '../shared/export';
@@ -89,6 +89,7 @@ const settingLockSystem = document.getElementById('setting-lock-system') as HTML
 const settingLockBlur = document.getElementById('setting-lock-blur') as HTMLInputElement;
 const settingLockPopupClose = document.getElementById('setting-lock-popup-close') as HTMLInputElement;
 const settingLearnDomains = document.getElementById('setting-learn-domains') as HTMLInputElement;
+const autolockSummary = document.getElementById('autolock-summary') as HTMLElement;
 const btnSavePrefs = document.getElementById('btn-save-prefs') as HTMLButtonElement;
 const btnDestroyVault = document.getElementById('btn-destroy-vault') as HTMLButtonElement;
 
@@ -766,17 +767,34 @@ btnRemovePin.addEventListener('click', async () => {
   await refreshUnlockMethods();
 });
 
-async function loadPreferences(): Promise<void> {
-  const settings = await getSettings();
-  settingAutolock.value = String(settings.autoLockMinutes);
-  settingLockSystem.checked = settings.lockOnSystemLock;
-  settingLockBlur.checked = settings.lockOnWindowBlur;
-  settingLockPopupClose.checked = settings.lockOnPopupClose;
-  settingLearnDomains.checked = settings.learnDomains;
-  await refreshUnlockMethods();
+function renderAutoLockSummary(): void {
+  const minutes = Number(settingAutolock.value);
+  const extraRules: string[] = [];
+  if (settingLockSystem.checked) {
+    extraRules.push('OS screen lock');
+  }
+  if (settingLockBlur.checked) {
+    extraRules.push('Chrome losing focus');
+  }
+  if (settingLockPopupClose.checked) {
+    extraRules.push('popup close');
+  }
+
+  if (minutes <= 0) {
+    if (extraRules.length === 0) {
+      autolockSummary.textContent =
+        'All automatic lock rules are off. The vault stays unlocked until Chrome exits or you lock it manually.';
+    } else {
+      autolockSummary.textContent = `Inactivity timer is off, but the vault will still lock on: ${extraRules.join(', ')}. Uncheck those above to stay unlocked.`;
+    }
+  } else {
+    const unit = minutes === 1 ? '1 minute' : `${minutes} minutes`;
+    const suffix = extraRules.length > 0 ? `, plus ${extraRules.join(', ')}` : '';
+    autolockSummary.textContent = `Vault locks after ${unit} of inactivity${suffix}.`;
+  }
 }
 
-btnSavePrefs.addEventListener('click', async () => {
+async function savePreferences(): Promise<void> {
   await updateSettings({
     autoLockMinutes: Number(settingAutolock.value),
     lockOnSystemLock: settingLockSystem.checked,
@@ -784,7 +802,46 @@ btnSavePrefs.addEventListener('click', async () => {
     lockOnPopupClose: settingLockPopupClose.checked,
     learnDomains: settingLearnDomains.checked,
   });
+  renderAutoLockSummary();
+  try {
+    await chrome.runtime.sendMessage({ type: 'SYNC_AUTO_LOCK' });
+  } catch {
+    // Background worker syncs via chrome.storage.onChanged as well
+  }
   showToast('Preferences saved.');
+}
+
+async function loadPreferences(): Promise<void> {
+  const settings = await getSettings();
+  settingAutolock.value = String(settings.autoLockMinutes);
+  settingLockSystem.checked = settings.lockOnSystemLock;
+  settingLockBlur.checked = settings.lockOnWindowBlur;
+  settingLockPopupClose.checked = settings.lockOnPopupClose;
+  settingLearnDomains.checked = settings.learnDomains;
+  renderAutoLockSummary();
+  await refreshUnlockMethods();
+}
+
+for (const control of [
+  settingAutolock,
+  settingLockSystem,
+  settingLockBlur,
+  settingLockPopupClose,
+  settingLearnDomains,
+]) {
+  control.addEventListener('change', () => {
+    void savePreferences();
+  });
+}
+
+btnSavePrefs.addEventListener('click', () => {
+  void savePreferences();
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && SETTINGS_STORAGE_KEY in changes) {
+    void loadPreferences();
+  }
 });
 
 btnDestroyVault.addEventListener('click', async () => {

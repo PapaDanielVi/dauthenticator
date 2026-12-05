@@ -8,6 +8,8 @@ import {
   unlockVault,
   lockVault,
   loadVault,
+  touchSessionActivity,
+  SESSION_STORAGE_KEY,
   WrongPasswordError,
 } from '../crypto/vault';
 import { hasBiometrics } from '../crypto/biometrics';
@@ -502,6 +504,14 @@ formSetup.addEventListener('submit', async (e) => {
 // 2. Unlock Forms & Methods
 let navigatingAway = false;
 
+async function notifyBackground(type: 'UNLOCK_VAULT' | 'LOCK_VAULT' | 'POPUP_CLOSED'): Promise<void> {
+  try {
+    await chrome.runtime.sendMessage({ type });
+  } catch {
+    // Background worker also tracks session state via chrome.storage.onChanged
+  }
+}
+
 btnUnlockBiometric.addEventListener('click', async () => {
   navigatingAway = true;
   unlockBioError.classList.add('hidden');
@@ -529,7 +539,7 @@ formUnlockPin.addEventListener('submit', async (e) => {
   }
   try {
     await unlockWithPin(pin);
-    await chrome.runtime.sendMessage({ type: 'UNLOCK_VAULT' });
+    await notifyBackground('UNLOCK_VAULT');
     await init();
   } catch (err) {
     unlockPinError.textContent = (err as Error).message || 'Failed to unlock with PIN.';
@@ -558,7 +568,7 @@ formUnlock.addEventListener('submit', async (e) => {
   unlockError.classList.add('hidden');
   try {
     await unlockVault(unlockPassword.value);
-    await chrome.runtime.sendMessage({ type: 'UNLOCK_VAULT' });
+    await notifyBackground('UNLOCK_VAULT');
     await init();
   } catch (err) {
     if (err instanceof WrongPasswordError) {
@@ -630,7 +640,7 @@ btnToggleAllVisibility.addEventListener('click', async () => {
 // 4. Header buttons
 btnLockVault.addEventListener('click', async () => {
   await lockVault();
-  await chrome.runtime.sendMessage({ type: 'LOCK_VAULT' });
+  await notifyBackground('LOCK_VAULT');
   if (timerInterval) clearInterval(timerInterval);
   switchView('unlock');
 });
@@ -662,11 +672,13 @@ btnScanScreen.addEventListener('click', async () => {
 });
 
 btnUploadQrImage.addEventListener('click', () => {
+  navigatingAway = true;
   headerQrFileInput.value = '';
   headerQrFileInput.click();
 });
 
 headerQrFileInput.addEventListener('change', async () => {
+  navigatingAway = false;
   const file = headerQrFileInput.files?.[0];
   if (file) {
     await processDroppedFile(file);
@@ -984,10 +996,12 @@ formAccount.addEventListener('submit', async (e) => {
 
 // Dropzone QR code parsing
 qrDropzone.addEventListener('click', () => {
+  navigatingAway = true;
   qrFileInput.click();
 });
 
 qrFileInput.addEventListener('change', async () => {
+  navigatingAway = false;
   const file = qrFileInput.files?.[0];
   if (file) {
     await processDroppedFile(file);
@@ -1074,20 +1088,32 @@ document.addEventListener('paste', async (e) => {
   }
 });
 
+// Track user activity in the popup so inactivity auto-lock measures true inactivity
+for (const evt of ['pointerdown', 'keydown'] as const) {
+  document.addEventListener(evt, () => {
+    if (!viewMain.classList.contains('hidden')) {
+      void touchSessionActivity();
+    }
+  });
+}
+
 // Automatically lock on popup close if the setting is enabled
 window.addEventListener('pagehide', () => {
   if (!navigatingAway) {
-    chrome.runtime.sendMessage({ type: 'POPUP_CLOSED' });
+    void notifyBackground('POPUP_CLOSED');
   }
 });
 
-// Sync UI state if session changes in another window (e.g. biometric unlock window)
-chrome.storage.onChanged.addListener(async (_changes, area) => {
-  if (area === 'session') {
+// Sync UI state if session key changes in another window (e.g. biometric unlock window)
+chrome.storage.onChanged.addListener(async (changes, area) => {
+  if (area === 'session' && SESSION_STORAGE_KEY in changes) {
     const unlocked = await isUnlocked();
     if (unlocked) {
-      await init();
+      if (viewMain.classList.contains('hidden')) {
+        await init();
+      }
     } else if (await hasVault()) {
+      if (timerInterval) clearInterval(timerInterval);
       switchView('unlock');
     }
   }

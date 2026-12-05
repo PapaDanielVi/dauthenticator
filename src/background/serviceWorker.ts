@@ -7,42 +7,35 @@
  * - Handles the keyboard shortcut (Command/Ctrl+Shift+L) to find matching OTP and autofill.
  * - Executes autofill script injection on demand.
  */
-import { hardenStorageAccess, isUnlocked, loadVault, lockVault, getUnlockedAt, hasVault } from '../crypto/vault';
+import {
+  hardenStorageAccess,
+  isUnlocked,
+  loadVault,
+  lockVault,
+  hasVault,
+  SESSION_STORAGE_KEY,
+  VAULT_STORAGE_KEY,
+} from '../crypto/vault';
 import { addAccounts } from '../shared/vaultOps';
 import { generateCode } from '../crypto/totp';
 import { hostnameFromUrl, matchAccounts, pickAutofillAccount } from '../shared/match';
-import { getSettings } from '../shared/settings';
+import { SETTINGS_STORAGE_KEY } from '../shared/settings';
 import { importFromImage } from '../importers';
 import type { FillCodeMessage } from '../shared/messages';
-
-const AUTO_LOCK_ALARM = 'dauth.autoLockCheck';
+import {
+  AUTO_LOCK_ALARM,
+  checkAutoLock,
+  handleIdleStateChange,
+  handlePopupClosed,
+  handleWindowFocusChange,
+  syncAutoLockAlarm,
+} from './autoLock';
 
 async function setupStorageSecurity(): Promise<void> {
   try {
     await hardenStorageAccess();
   } catch (err) {
     console.error('Failed to set storage access level:', err);
-  }
-}
-
-async function checkAutoLock(): Promise<void> {
-  const unlocked = await isUnlocked();
-  if (!unlocked) {
-    return;
-  }
-  const settings = await getSettings();
-  if (settings.autoLockMinutes <= 0) {
-    return;
-  }
-  const unlockedAt = await getUnlockedAt();
-  if (!unlockedAt) {
-    return;
-  }
-  const elapsedMs = Date.now() - unlockedAt;
-  const timeoutMs = settings.autoLockMinutes * 60 * 1000;
-  if (elapsedMs >= timeoutMs) {
-    await lockVault();
-    updateBadge();
   }
 }
 
@@ -125,10 +118,12 @@ async function autofillActiveTab(): Promise<void> {
   }
 }
 
-// Hardening on service worker initialization
-setupStorageSecurity().catch((err) => {
-  console.error('Failed to set storage access level during initialization:', err);
-});
+// Hardening and alarm sync on service worker initialization
+setupStorageSecurity()
+  .then(() => syncAutoLockAlarm())
+  .catch((err) => {
+    console.error('Failed to initialize storage security or auto-lock alarm:', err);
+  });
 
 function setupContextMenu(): void {
   try {
@@ -150,13 +145,14 @@ function setupContextMenu(): void {
 // Lifecycle events
 chrome.runtime.onInstalled.addListener(async () => {
   await setupStorageSecurity();
-  await chrome.alarms.create(AUTO_LOCK_ALARM, { periodInMinutes: 1 });
+  await syncAutoLockAlarm();
   await updateBadge();
   setupContextMenu();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await setupStorageSecurity();
+  await syncAutoLockAlarm();
   await updateBadge();
   setupContextMenu();
 });
@@ -165,6 +161,7 @@ chrome.runtime.onStartup.addListener(async () => {
 chrome.contextMenus.onClicked.addListener(async (info: any) => {
   if (info.menuItemId === 'lock-vault-action') {
     await lockVault();
+    await syncAutoLockAlarm();
     await updateBadge();
   }
   if (info.menuItemId === 'import-qr-from-image') {
@@ -175,29 +172,26 @@ chrome.contextMenus.onClicked.addListener(async (info: any) => {
 // Periodic alarm check for inactivity timeout
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === AUTO_LOCK_ALARM) {
-    await checkAutoLock();
+    const locked = await checkAutoLock();
+    if (locked) {
+      await updateBadge();
+    }
   }
 });
 
 // System idle / lock detection
 chrome.idle.onStateChanged.addListener(async (state) => {
-  if (state === 'locked') {
-    const settings = await getSettings();
-    if (settings.lockOnSystemLock) {
-      await lockVault();
-      await updateBadge();
-    }
+  const locked = await handleIdleStateChange(state);
+  if (locked) {
+    await updateBadge();
   }
 });
 
 // Lock when browser window loses focus (if enabled)
 chrome.windows.onFocusChanged.addListener(async (windowId) => {
-  if (windowId === chrome.windows.WINDOW_ID_NONE) {
-    const settings = await getSettings();
-    if (settings.lockOnWindowBlur) {
-      await lockVault();
-      await updateBadge();
-    }
+  const locked = await handleWindowFocusChange(windowId);
+  if (locked) {
+    await updateBadge();
   }
 });
 
@@ -207,28 +201,51 @@ chrome.commands.onCommand.addListener(async (command) => {
     await autofillActiveTab();
   } else if (command === 'lock-vault') {
     await lockVault();
+    await syncAutoLockAlarm();
     await updateBadge();
+  }
+});
+
+// Keep badge and auto-lock alarm synchronized with storage changes across contexts
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session' && SESSION_STORAGE_KEY in changes) {
+    void Promise.all([updateBadge(), syncAutoLockAlarm()]);
+  } else if (area === 'local') {
+    if (SETTINGS_STORAGE_KEY in changes) {
+      void syncAutoLockAlarm();
+    }
+    if (VAULT_STORAGE_KEY in changes) {
+      void updateBadge();
+    }
   }
 });
 
 // Message listener for explicit lock actions or popup events
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === 'LOCK_VAULT') {
-    void lockVault().then(() => updateBadge()).then(() => sendResponse({ success: true }));
+    void lockVault()
+      .then(() => Promise.all([syncAutoLockAlarm(), updateBadge()]))
+      .then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false }));
     return true;
   }
   if (message?.type === 'POPUP_CLOSED') {
-    void (async () => {
-      const settings = await getSettings();
-      if (settings.lockOnPopupClose) {
-        await lockVault();
-        await updateBadge();
-      }
-    })();
-    return false;
+    void handlePopupClosed()
+      .then((locked) => (locked ? updateBadge() : undefined))
+      .then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false }));
+    return true;
   }
   if (message?.type === 'UNLOCK_VAULT') {
-    updateBadge();
+    void Promise.all([syncAutoLockAlarm(), updateBadge()])
+      .then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false }));
+    return true;
+  }
+  if (message?.type === 'SYNC_AUTO_LOCK') {
+    void syncAutoLockAlarm()
+      .then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false }));
     return true;
   }
   return false;
